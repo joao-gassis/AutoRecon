@@ -34,10 +34,17 @@ from .config import (
     DEFAULT_REPORT_DIR,
 )
 from .exceptions import AutoReconError, ReportError, ValidationError
-from .bruteforce import RateLimitPolicy, audit_password, generate_candidates, run_lockout_test
+from .bruteforce import (
+    LocalMockAuthenticator,
+    RateLimitPolicy,
+    audit_password,
+    evaluate_password_policy,
+    generate_candidates,
+    run_lockout_test,
+)
 from .models import ReconReport, utc_now
 from .recon import ScanOptions, run_recon
-from .reporting import write_report, summarize_findings
+from .reporting import write_report, write_json_report, new_findings_since, summarize_findings
 from .scanners import (
     analyze_exposure,
     check_robots_disclosure,
@@ -251,6 +258,29 @@ def show_files_result_human(report: ReconReport) -> None:
     print()
 
 
+def show_javascript_result(report: ReconReport) -> None:
+    """Exibe a descoberta passiva de JavaScript sem despejar o cÃ³digo."""
+    result = report.javascript
+    if result is None:
+        return
+    section("5. JavaScript e superfÃ­cie descoberta")
+    info(f"{result.scripts_checked} script(s) analisado(s) e {result.inline_blocks} bloco(s) inline.")
+    if result.endpoints:
+        info(f"{len(result.endpoints)} endpoint(s) same-origin identificado(s):")
+        for endpoint in sorted(result.endpoints, key=lambda item: (item.priority, item.url))[:30]:
+            tags = ", ".join(endpoint.categories) or "sem classificaÃ§Ã£o"
+            bullet(f"[{endpoint.priority}] {endpoint.url} — {tags}", indent=2)
+    if result.secret_indicators:
+        warn(f"{len(result.secret_indicators)} indicador(es) de segredo encontrado(s), sempre redigidos:")
+        for item in result.secret_indicators[:20]:
+            bullet(f"{item['kind']} em {item['source']} — {item['value']}", indent=2)
+    if result.internal_domains:
+        info("DomÃ­nios referenciados, nÃ£o acessados automaticamente: " + ", ".join(result.internal_domains[:20]))
+    if result.errors:
+        warn(f"{len(result.errors)} erro(s) na anÃ¡lise de JavaScript; consulte o relatÃ³rio.")
+    print()
+
+
 def show_offensive_result(report: ReconReport) -> None:
     """Exibe os resultados dos recursos ofensivos leves."""
     if report.exposures:
@@ -420,6 +450,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Nome do arquivo do relatório (ex.: relatorio_lab.md). Padrão: gerado automaticamente.",
     )
     scan.add_argument(
+        "--json-output",
+        default=None,
+        help="TambÃ©m salva o resultado completo em JSON (nome opcional).",
+    )
+    scan.add_argument(
+        "--baseline",
+        default=None,
+        help="Compara os achados com um JSON anterior e marca novidades no relatÃ³rio.",
+    )
+    scan.add_argument(
         "--paths",
         default=None,
         help=(
@@ -444,6 +484,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--deep",
         action="store_true",
         help="Ativa verificações passivas adicionais de TLS, robots.txt e exposições.",
+    )
+    scan.add_argument(
+        "--js-analysis",
+        action="store_true",
+        help="Analisa scripts same-origin, rotas, parâmetros e indicadores redigidos.",
+    )
+    scan.add_argument(
+        "--max-js-scripts",
+        type=int,
+        default=12,
+        help="Limita scripts same-origin analisados (padrão: 12).",
     )
     scan.add_argument(
         "--skip-exposure",
@@ -555,6 +606,20 @@ def build_parser() -> argparse.ArgumentParser:
     lt.add_argument("--max-delay", type=float, default=5.0)
     lt.add_argument("--json", action="store_true", help="Saída em JSON.")
 
+    auth = subparsers.add_parser(
+        "auth-sim", allow_abbrev=False,
+        help="Simula autenticaÃ§Ã£o, lockout e rate-limit somente offline",
+    )
+    auth.add_argument("--candidates", default="a,b,c,d", help="Candidatos fictÃ­cios separados por vÃ­rgula.")
+    auth.add_argument("--accepted-candidate", default=None, help="Candidato aceito pelo mock local.")
+    auth.add_argument("--max-attempts", type=int, default=5)
+    auth.add_argument("--lockout-after", type=int, default=5)
+    auth.add_argument("--rate-limit-after", type=int, default=None)
+    auth.add_argument("--initial-delay", type=float, default=0.0)
+    auth.add_argument("--backoff-factor", type=float, default=2.0)
+    auth.add_argument("--max-delay", type=float, default=5.0)
+    auth.add_argument("--json", action="store_true", help="SaÃ­da em JSON.")
+
     return parser
 
 
@@ -626,6 +691,8 @@ def run_scan(args: argparse.Namespace) -> int:
             raise ValidationError("--port deve estar entre 1 e 65535.")
         if args.threads < 1 or args.threads > 500:
             raise ValidationError("--threads deve estar entre 1 e 500.")
+        if args.max_js_scripts < 1 or args.max_js_scripts > 100:
+            raise ValidationError("--max-js-scripts deve estar entre 1 e 100.")
         if not (0 < args.port_timeout <= 60):
             raise ValidationError("--port-timeout deve estar entre 0 e 60 segundos.")
         if not (0 < args.http_timeout <= 120):
@@ -650,6 +717,8 @@ def run_scan(args: argparse.Namespace) -> int:
         skip_http=args.skip_http,
         check_tls=getattr(args, "check_tls", False) or getattr(args, "deep", False),
         check_robots=getattr(args, "check_robots", False) or getattr(args, "deep", False),
+        check_javascript=getattr(args, "js_analysis", False) or getattr(args, "deep", False),
+        max_js_scripts=args.max_js_scripts,
         skip_exposure=getattr(args, "skip_exposure", False),
     )
 
@@ -698,6 +767,9 @@ def run_scan(args: argparse.Namespace) -> int:
 
     report.finished_at = utc_now()
 
+    if getattr(args, "baseline", None):
+        report.new_findings = new_findings_since(report, args.baseline)
+
     # Se a varredura de portas foi interrompida internamente (Ctrl+C durante
     # uma thread), o relatório é marcado e o código de saída vira 130.
     if report.interrupted and exit_code == 0:
@@ -713,6 +785,7 @@ def run_scan(args: argparse.Namespace) -> int:
         show_ports_result(report)
     if not options.skip_files and not options.skip_http:
         show_files_result_human(report)
+    show_javascript_result(report)
     show_offensive_result(report)
 
     # 6) Relatório.
@@ -724,6 +797,15 @@ def run_scan(args: argparse.Namespace) -> int:
         error(str(exc))
         report.errors.append(str(exc))
         exit_code = exit_code or 1
+
+    if getattr(args, "json_output", None):
+        try:
+            json_path = write_json_report(report, args.output, args.json_output)
+            ok(f"JSON salvo em: {json_path}")
+        except ReportError as exc:
+            error(str(exc))
+            report.errors.append(str(exc))
+            exit_code = exit_code or 1
 
     show_summary(report, report_path)
 
@@ -929,8 +1011,11 @@ def run_password_audit(args: argparse.Namespace) -> int:
     configure_terminal(use_color=False if getattr(args, "no_color", False) else None)
     password = args.password if args.password is not None else getpass.getpass("Senha (não será exibida): ")
     result = audit_password(password)
+    policy = evaluate_password_policy(password)
     if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        payload = result.to_dict()
+        payload["policy"] = policy.to_dict()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         section("Auditoria local de senha")
         kv("Tamanho", str(result.length))
@@ -987,6 +1072,35 @@ def run_lockout_test_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_auth_sim_command(args: argparse.Namespace) -> int:
+    """Executa um autenticador mock sem rede, sockets ou credenciais reais."""
+    try:
+        candidates = [item for item in args.candidates.split(",") if item]
+        policy = RateLimitPolicy(args.max_attempts, args.initial_delay, args.backoff_factor, args.max_delay)
+        mock_auth = LocalMockAuthenticator(
+            args.accepted_candidate,
+            lockout_after=args.lockout_after,
+            rate_limit_after=args.rate_limit_after,
+        )
+        result = run_lockout_test(mock_auth, candidates, policy)
+    except (ValueError, TypeError) as exc:
+        error(str(exc))
+        return 2
+    payload = result.to_dict()
+    payload["offline"] = True
+    payload["mock_attempts"] = mock_auth.attempts
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        section("Simulação offline de autenticação")
+        kv("Tentativas", str(result.attempts))
+        kv("Aceitou candidato", "sim" if result.accepted else "não")
+        kv("Lockout", "detectado" if result.locked_out else "não detectado")
+        kv("Rate limit", "detectado" if result.rate_limited else "não detectado")
+        info("Nenhuma rede, URL ou credencial real foi utilizada.")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Ponto de entrada do CLI. Retorna o código de saída do processo."""
     configure_terminal()
@@ -1017,6 +1131,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "password-audit": run_password_audit,
         "candidates": run_candidates,
         "lockout-test": run_lockout_test_command,
+        "auth-sim": run_auth_sim_command,
     }
     handler = handlers.get(args.command or "")
     if handler is not None:

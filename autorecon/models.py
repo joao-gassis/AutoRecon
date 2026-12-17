@@ -347,6 +347,50 @@ class TechFingerprint:
 
 
 @dataclass
+class EndpointObservation:
+    """Endpoint descoberto passivamente em HTML/JavaScript."""
+
+    url: str
+    source: str
+    parameter_names: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)
+    priority: str = "Baixa"
+    evidence: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "source": self.source,
+            "parameter_names": self.parameter_names,
+            "categories": self.categories,
+            "priority": self.priority,
+            "evidence": self.evidence,
+        }
+
+
+@dataclass
+class JavascriptScanResult:
+    """Resultado da coleta limitada e passiva de JavaScript same-origin."""
+
+    scripts_checked: int = 0
+    inline_blocks: int = 0
+    endpoints: list[EndpointObservation] = field(default_factory=list)
+    secret_indicators: list[dict[str, str]] = field(default_factory=list)
+    internal_domains: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scripts_checked": self.scripts_checked,
+            "inline_blocks": self.inline_blocks,
+            "endpoints": [item.to_dict() for item in self.endpoints],
+            "secret_indicators": self.secret_indicators,
+            "internal_domains": self.internal_domains,
+            "errors": self.errors,
+        }
+
+
+@dataclass
 class ReconReport:
     """Agrega todos os resultados de uma execução do AutoRecon."""
 
@@ -362,6 +406,8 @@ class ReconReport:
     tls_cert: TlsCertResult | None = None
     robots_disclosure: RobotsDisclosureResult | None = None
     tech_fingerprint: TechFingerprint | None = None
+    javascript: JavascriptScanResult | None = None
+    new_findings: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     interrupted: bool = False
     tool_version: str = "1.0.0"
@@ -386,6 +432,8 @@ class ReconReport:
             "tls_cert": self.tls_cert.to_dict() if self.tls_cert else None,
             "robots_disclosure": self.robots_disclosure.to_dict() if self.robots_disclosure else None,
             "tech_fingerprint": self.tech_fingerprint.to_dict() if self.tech_fingerprint else None,
+            "javascript": self.javascript.to_dict() if self.javascript else None,
+            "new_findings": self.new_findings,
             "errors": self.errors,
             "interrupted": self.interrupted,
             "duration_seconds": round(self.duration_seconds, 2),

@@ -31,6 +31,110 @@ class PasswordAuditResult:
 
 
 @dataclass(frozen=True)
+class AuthSignal:
+    """Sinal normalizado de um autenticador local/mock."""
+
+    accepted: bool = False
+    locked_out: bool = False
+    rate_limited: bool = False
+    status_code: int | None = None
+    retry_after_seconds: float | None = None
+    reason: str = ""
+
+    def to_outcome(self) -> bool | str:
+        if self.accepted:
+            return True
+        if self.locked_out:
+            return "locked_out"
+        if self.rate_limited:
+            return "rate_limited"
+        return False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "accepted": self.accepted,
+            "locked_out": self.locked_out,
+            "rate_limited": self.rate_limited,
+            "status_code": self.status_code,
+            "retry_after_seconds": self.retry_after_seconds,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class PasswordPolicyResult:
+    """Resultado de uma política local sem armazenar a senha analisada."""
+
+    length: int
+    score: int
+    entropy_bits_estimate: float
+    recommendations: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "length": self.length,
+            "score": self.score,
+            "entropy_bits_estimate": round(self.entropy_bits_estimate, 2),
+            "recommendations": list(self.recommendations),
+        }
+
+
+class LocalMockAuthenticator:
+    """Autenticador determinístico para testes offline de lockout/rate-limit."""
+
+    def __init__(
+        self,
+        accepted_candidate: str | None = None,
+        *,
+        lockout_after: int | None = 5,
+        rate_limit_after: int | None = None,
+    ) -> None:
+        if lockout_after is not None and lockout_after < 1:
+            raise ValueError("lockout_after deve ser >= 1 ou None")
+        if rate_limit_after is not None and rate_limit_after < 1:
+            raise ValueError("rate_limit_after deve ser >= 1 ou None")
+        self.accepted_candidate = accepted_candidate
+        self.lockout_after = lockout_after
+        self.rate_limit_after = rate_limit_after
+        self.attempts = 0
+        self.locked = False
+
+    def __call__(self, candidate: str) -> AuthSignal:
+        if self.locked:
+            return AuthSignal(locked_out=True, status_code=423, reason="mock bloqueado")
+        self.attempts += 1
+        if self.rate_limit_after is not None and self.attempts >= self.rate_limit_after:
+            return AuthSignal(rate_limited=True, status_code=429, retry_after_seconds=1.0, reason="mock rate-limited")
+        if self.accepted_candidate is not None and candidate == self.accepted_candidate:
+            return AuthSignal(accepted=True, status_code=200, reason="mock aceitou")
+        if self.lockout_after is not None and self.attempts >= self.lockout_after:
+            self.locked = True
+            return AuthSignal(locked_out=True, status_code=423, reason="mock lockout")
+        return AuthSignal(status_code=401, reason="mock rejeitou")
+
+
+def evaluate_password_policy(password: str) -> PasswordPolicyResult:
+    """Avalia uma senha localmente e nunca devolve seu conteúdo."""
+    if not isinstance(password, str):
+        raise TypeError("password deve ser str")
+    charset = 0
+    if any(c.islower() for c in password): charset += 26
+    if any(c.isupper() for c in password): charset += 26
+    if any(c.isdigit() for c in password): charset += 10
+    if any(not c.isalnum() for c in password): charset += 33
+    import math
+    entropy = len(password) * math.log2(charset or 1)
+    recommendations: list[str] = []
+    if len(password) < 12:
+        recommendations.append("use pelo menos 12 caracteres")
+    if len(set(password)) <= max(1, len(password) // 3):
+        recommendations.append("evite padrões muito repetitivos")
+    if password.casefold() in {item.casefold() for item in DEFAULT_COMMON_PASSWORDS}:
+        recommendations.append("não use senhas comuns")
+    return PasswordPolicyResult(len(password), min(5, sum(bool(x) for x in (len(password) >= 12, charset >= 52, charset >= 62, entropy >= 60, len(set(password)) > 4))), entropy, tuple(recommendations))
+
+
+@dataclass(frozen=True)
 class RateLimitPolicy:
     """Limites rígidos para testes de um autenticador de laboratório."""
 
@@ -112,7 +216,7 @@ def generate_candidates(alphabet: str, min_length: int, max_length: int, limit: 
 
 
 def run_lockout_test(
-    authenticate: Callable[[str], bool | str],
+    authenticate: Callable[[str], bool | str | AuthSignal],
     candidates: Iterable[str],
     policy: RateLimitPolicy = RateLimitPolicy(),
     *,
@@ -127,6 +231,8 @@ def run_lockout_test(
         if delay: sleep_fn(delay)
         try:
             outcome = authenticate(candidate)
+            if isinstance(outcome, AuthSignal):
+                outcome = outcome.to_outcome()
         except Exception as exc:
             result.errors.append(type(exc).__name__)
             break

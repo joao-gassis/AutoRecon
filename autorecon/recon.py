@@ -38,6 +38,7 @@ from .scanners import (
     detect_tech,
     resolve_target,
     scan_ports,
+    scan_javascript,
 )
 from .target import Target
 
@@ -64,6 +65,8 @@ class ScanOptions:
     # Recursos ofensivos leves: habilitados por padrão, desligáveis.
     check_tls: bool = False
     check_robots: bool = False
+    check_javascript: bool = False
+    max_js_scripts: int = 12
     skip_exposure: bool = False
 
 
@@ -132,6 +135,16 @@ def run_recon(
         )
         report.http_probes = probes
         report.header_analyses = analyses
+
+        if opts.check_javascript:
+            notify("javascript", "Analisando JavaScript e rotas descobertas...")
+            report.javascript = scan_javascript(
+                target,
+                probes,
+                timeout=opts.http_timeout,
+                max_scripts=opts.max_js_scripts,
+                user_agent=opts.user_agent or "AutoRecon/1.0",
+            )
 
         # Descobre qual esquema responder de fato (para as etapas seguintes).
         active_schemes = [p.scheme for p in probes if p.reachable]

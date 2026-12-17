@@ -1,5 +1,19 @@
 # JOTTASCAN
 
+O modo `--deep` também analisa JavaScript same-origin de forma limitada,
+encontra rotas e parâmetros, redige indicadores de possíveis segredos e pode
+comparar achados com um JSON anterior. Ele não executa scripts, não envia
+payloads e não acessa domínios externos descobertos no código.
+
+Para salvar JSON e destacar novidades em relação a uma execução anterior:
+
+```powershell
+& ".\.venv\Scripts\python.exe" -m autorecon scan 127.0.0.1 `
+  --deep `
+  --json-output resultado.json `
+  --baseline reports/execucao-anterior.json
+```
+
 Reconhecimento de segurança para laboratórios e ambientes com autorização.
 
 O JOTTASCAN ajuda a responder uma pergunta simples: **o que está visível no meu alvo e o que devo revisar primeiro?** Ele reúne informações de DNS, HTTP, TLS, portas TCP, arquivos públicos e sinais básicos de configuração. No final, gera um relatório Markdown com evidências e recomendações.

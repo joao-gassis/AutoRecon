@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import unittest
 
-from autorecon.bruteforce import RateLimitPolicy, audit_password, generate_candidates, run_lockout_test
+from autorecon.bruteforce import (
+    AuthSignal,
+    LocalMockAuthenticator,
+    RateLimitPolicy,
+    audit_password,
+    evaluate_password_policy,
+    generate_candidates,
+    run_lockout_test,
+)
 
 
 class TestDefensiveBruteforce(unittest.TestCase):
@@ -30,6 +38,23 @@ class TestDefensiveBruteforce(unittest.TestCase):
         limited = run_lockout_test(lambda _: "rate_limited", ["x"])
         self.assertTrue(locked.locked_out)
         self.assertTrue(limited.rate_limited)
+
+    def test_local_mock_authenticator_is_offline_and_bounded(self):
+        mock_auth = LocalMockAuthenticator("ok", lockout_after=3)
+        result = run_lockout_test(
+            mock_auth,
+            ["nope", "ok"],
+            RateLimitPolicy(max_attempts=3),
+        )
+        self.assertTrue(result.accepted)
+        self.assertEqual(mock_auth.attempts, 2)
+
+    def test_auth_signal_and_password_policy_do_not_expose_secret(self):
+        signal = AuthSignal(rate_limited=True, status_code=429, retry_after_seconds=2)
+        self.assertEqual(signal.to_outcome(), "rate_limited")
+        result = evaluate_password_policy("senha-super-secreta")
+        self.assertGreater(result.entropy_bits_estimate, 0)
+        self.assertNotIn("senha-super-secreta", str(result.to_dict()))
 
 
 if __name__ == "__main__":

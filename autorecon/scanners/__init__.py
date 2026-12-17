@@ -8,6 +8,7 @@ from .dns import resolve_target, check_tcp_reachability
 from .http import probe_scheme, analyze_headers, collect_http
 from .ports import scan_ports
 from .publicfiles import check_public_files
+from .javascript import scan_javascript
 from .offensive import (
     analyze_exposure,
     check_tls,
@@ -32,6 +33,7 @@ __all__ = [
     "collect_http",
     "scan_ports",
     "check_public_files",
+    "scan_javascript",
     "analyze_exposure",
     "check_tls",
     "check_robots_disclosure",

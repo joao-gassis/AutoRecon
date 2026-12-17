@@ -8,6 +8,7 @@ rápidas de mitigação.
 from __future__ import annotations
 
 import re
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -134,6 +135,30 @@ def _header_findings(analysis: HeaderAnalysis) -> list[dict[str, Any]]:
 def _disclosure_findings(analysis: HeaderAnalysis) -> list[dict[str, Any]]:
     """Achados de vazamento de informação (Server/X-Powered-By)."""
     out: list[dict[str, Any]] = []
+    cors_origin = analysis.raw_headers.get("access-control-allow-origin", "")
+    cors_credentials = analysis.raw_headers.get("access-control-allow-credentials", "")
+    if cors_origin == "*" and cors_credentials.lower() == "true":
+        out.append(
+            {
+                "category": "CORS",
+                "title": "CORS combina origem curinga com credenciais",
+                "severity": "Alta",
+                "evidence": "Access-Control-Allow-Origin: * e Access-Control-Allow-Credentials: true.",
+                "target": analysis.url,
+                "recommendation": "Permita somente origens confiáveis e revise o envio de credenciais.",
+            }
+        )
+    elif cors_origin == "*":
+        out.append(
+            {
+                "category": "CORS",
+                "title": "CORS permite qualquer origem",
+                "severity": "Baixa",
+                "evidence": "Access-Control-Allow-Origin: *.",
+                "target": analysis.url,
+                "recommendation": "Restrinja as origens se a resposta expuser dados ou endpoints sensíveis.",
+            }
+        )
     for header, value in analysis.info_disclosure.items():
         if header in ("server", "x-powered-by"):
             out.append(
@@ -357,6 +382,39 @@ def _offensive_findings(report: ReconReport) -> list[dict[str, Any]]:
     return out
 
 
+def _javascript_findings(report: ReconReport) -> list[dict[str, Any]]:
+    """Transforma descobertas JS passivas em itens para revisÃ£o manual."""
+    result = report.javascript
+    if result is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for endpoint in result.endpoints:
+        if not endpoint.categories:
+            continue
+        out.append(
+            {
+                "category": "SuperfÃ­cie JavaScript",
+                "title": f"Endpoint descoberto: {endpoint.url}",
+                "severity": endpoint.priority,
+                "evidence": f"Fonte: {endpoint.source}; parÃ¢metros: {', '.join(endpoint.parameter_names) or 'nenhum'}.",
+                "target": endpoint.url,
+                "recommendation": "Confirme autenticaÃ§Ã£o, autorizaÃ§Ã£o por objeto e validaÃ§Ã£o de entrada manualmente; nenhum payload foi enviado.",
+            }
+        )
+    for indicator in result.secret_indicators:
+        out.append(
+            {
+                "category": "PossÃ­vel segredo em JavaScript",
+                "title": f"{indicator['kind']} em recurso pÃºblico",
+                "severity": "Alta",
+                "evidence": f"Fonte: {indicator['source']}; valor redigido: {indicator['value']}.",
+                "target": indicator["source"],
+                "recommendation": "Revogue e substitua o segredo se confirmado; prefira armazenamento no servidor e nÃ£o publique credenciais no frontend.",
+            }
+        )
+    return out
+
+
 def summarize_findings(report: ReconReport) -> list[dict[str, Any]]:
     """Agrega todos os achados de uma execução e ordena por severidade."""
     findings: list[dict[str, Any]] = []
@@ -368,6 +426,7 @@ def summarize_findings(report: ReconReport) -> list[dict[str, Any]]:
         findings.extend(_port_findings(report.port_scan))
     findings.extend(_file_findings(report.public_files))
     findings.extend(_offensive_findings(report))
+    findings.extend(_javascript_findings(report))
 
     findings.sort(key=lambda f: (_severity_rank(f["severity"]), f["category"], f["title"]))
     return findings
@@ -827,6 +886,34 @@ def _section_methodology_and_errors(report: ReconReport) -> list[str]:
 # API pública
 # ---------------------------------------------------------------------------
 
+def _finding_key(finding: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(finding.get("category", "")),
+        str(finding.get("title", "")),
+        str(finding.get("target", "")),
+    )
+
+
+def new_findings_since(report: ReconReport, baseline_path: str | Path) -> list[dict[str, Any]]:
+    """Compara achados atuais com um JSON anterior sem acessar a rede."""
+    try:
+        payload = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+        previous = {_finding_key(item) for item in payload.get("findings", [])}
+    except (OSError, ValueError, AttributeError):
+        return summarize_findings(report)
+    return [item for item in summarize_findings(report) if _finding_key(item) not in previous]
+
+
+def _section_diff(report: ReconReport) -> list[str]:
+    if not report.new_findings:
+        return []
+    lines = ["## Novidades desde a execuÃ§Ã£o anterior", "", f"{len(report.new_findings)} achado(s) novo(s):", ""]
+    for item in report.new_findings:
+        lines.append(f"- **{item['severity']}** — {_md_escape(item['title'])} ({_md_escape(item['target'])})")
+    lines.append("")
+    return lines
+
+
 def render_markdown(report: ReconReport) -> str:
     """Renderiza o relatório completo em uma string Markdown."""
     findings = summarize_findings(report)
@@ -840,6 +927,7 @@ def render_markdown(report: ReconReport) -> str:
     lines.extend(_section_files(report.public_files))
     lines.extend(_section_offensive(report))
     lines.extend(_section_findings(findings))
+    lines.extend(_section_diff(report))
     lines.extend(_section_methodology_and_errors(report))
 
     return "\n".join(lines).rstrip() + "\n"
@@ -879,5 +967,28 @@ def write_report(
         path = directory / name
         path.write_text(render_markdown(report), encoding="utf-8")
         return path
+    except OSError as exc:
+        raise ReportError(f"Falha ao gravar o relatÃ³rio em {output_dir!r}: {exc}") from exc
+
+
+def write_json_report(
+    report: ReconReport,
+    output_dir: str | Path,
+    filename: Optional[str] = None,
+) -> Path:
+    """Grava o resultado completo e os achados em JSON."""
+    try:
+        directory = Path(output_dir).expanduser().resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        name = Path(filename).name if filename else default_report_filename(report.target, report.started_at).replace(".md", ".json")
+        if not name.lower().endswith(".json"):
+            name += ".json"
+        path = directory / name
+        payload = report.to_dict()
+        payload["findings"] = summarize_findings(report)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+    except (OSError, TypeError, ValueError) as exc:
+        raise ReportError(f"Falha ao gravar JSON em {output_dir!r}: {exc}") from exc
     except OSError as exc:
         raise ReportError(f"Não foi possível gravar o relatório em {output_dir!r}: {exc}") from exc
