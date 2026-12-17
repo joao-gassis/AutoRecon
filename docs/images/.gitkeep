@@ -1,0 +1,6 @@
+# Coloque aqui o print/GIF da ferramenta em execução (ex.: demo.gif).
+#
+# Sugestão de fluxo para gravar a demonstração:
+#   1. python -m autorecon scan http://127.0.0.1:8080 --scheme http --port 8080
+#   2. Mostre o aviso ético, a confirmação "sim", a saída das 4 etapas e o
+#      caminho do relatório Markdown gerado.

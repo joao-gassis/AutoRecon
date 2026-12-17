@@ -1,0 +1,13 @@
+# AutoRecon — dependências OPCIONAIS.
+#
+# O AutoRecon funciona apenas com a biblioteca padrão do Python 3.10+.
+# As bibliotecas abaixo melhoram a experiência quando instaladas:
+#
+#   requests  -> backend HTTP mais robusto (TLS, redirects, timeouts finos)
+#   certifi   -> CA bundle confiável em instalações embarcadas do Windows
+#   colorama  -> cores ANSI em consoles antigos do Windows (não obrigatório)
+#
+# Instale com: pip install -r requirements.txt
+
+requests>=2.31
+certifi>=2023.7
